@@ -45,13 +45,16 @@ cat >"${SERVICE}" <<EOF
 Description=HS-NAS-R1 native display panel
 After=local-fs.target systemd-udev-settle.service
 Wants=systemd-udev-settle.service
+# Never give up restarting: a wedged probe or a failed boot-time modeset must
+# not leave the panel dark until someone notices and logs in.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=${BIN}
 Environment=RUST_LOG=info
-Restart=on-failure
+Restart=always
 RestartSec=2
 KillSignal=SIGTERM
 TimeoutStopSec=10

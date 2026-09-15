@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -377,8 +380,10 @@ fn read_disk_health() -> Vec<DiskHealth> {
             read_emmc_wear(name, &mut disk);
         }
 
-        // SMART
-        let smart = run_cmd("smartctl", &["-H", "-A", &format!("/dev/{}", name)]);
+        // SMART: cached for SMART_REFRESH and probed with `-n standby`, so a
+        // spun-down drive is never woken just to read counters that change
+        // over hours.
+        let smart = smart_report(name);
         parse_smart(&smart, &mut disk);
 
         disks.push(disk);
@@ -787,12 +792,112 @@ fn read_hostname() -> String {
 
 // ── Helpers ────────────────────────────────────────────────
 
+/// Longest a single external probe may run before it is killed. This bounds
+/// the damage from a wedged daemon: a `docker ps` waiting on an unresponsive
+/// dockerd used to block the collector thread forever.
+const CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `smartctl -n standby` returns immediately when a drive is spun down, so its
+/// timeout can be much tighter than the general command timeout.
+const SMART_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// SMART counters move over hours, and every probe can cost a spindle-up on an
+/// idle drive, so readings are refreshed at most this often.
+const SMART_REFRESH: Duration = Duration::from_secs(600);
+
 fn run_cmd(cmd: &str, args: &[&str]) -> String {
-    Command::new(cmd)
+    run_cmd_with_timeout(cmd, args, CMD_TIMEOUT).0
+}
+
+/// Runs `cmd`, returning trimmed stdout and its exit code. A `None` status
+/// means the command could not be spawned, or was killed after `timeout`.
+fn run_cmd_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> (String, Option<i32>) {
+    let mut child = match Command::new(cmd)
         .args(args)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            log::debug!("{} is unavailable: {}", cmd, error);
+            return (String::new(), None);
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                log::warn!(
+                    "{} {:?} timed out after {:?}; killing it",
+                    cmd,
+                    args,
+                    timeout
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return (String::new(), None);
+            }
+            Err(error) => {
+                log::warn!("{} {:?} could not be waited for: {}", cmd, args, error);
+                let _ = child.kill();
+                return (String::new(), None);
+            }
+        }
+    };
+
+    // The child has exited, so draining its pipe returns the buffered output
+    // and then EOF.
+    let mut output = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = std::io::BufReader::new(stdout).read_to_string(&mut output);
+    }
+    (output.trim().to_string(), status)
+}
+
+/// SMART report for `name`, cached for `SMART_REFRESH`.
+///
+/// `-n standby` makes smartctl exit 2 instead of spinning a sleeping drive up,
+/// and in that case (or when the probe fails) the previous reading is kept so
+/// the panel keeps showing the last known values instead of blanking out.
+fn smart_report(name: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+
+    {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((stamp, output)) = cached.get(name) {
+            if now.duration_since(*stamp) < SMART_REFRESH {
+                return output.clone();
+            }
+        }
+    }
+
+    let device = format!("/dev/{}", name);
+    let (output, status) = run_cmd_with_timeout(
+        "smartctl",
+        &["-n", "standby", "-H", "-A", &device],
+        SMART_TIMEOUT,
+    );
+
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = cached.get(name).map(|(_, output)| output.clone());
+    let skipped = output.is_empty() || status == Some(2);
+    let stored = match (skipped, previous) {
+        (true, Some(previous)) => previous,
+        _ => output,
+    };
+    cached.insert(name.to_string(), (now, stored.clone()));
+    stored
 }
 
 fn round1(v: f64) -> f64 {

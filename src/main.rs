@@ -16,6 +16,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Restart the panel when the collectors have been silent this long. The fast
+/// worker produces a sample every 500 ms, so this only trips when it is wedged.
+const WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn main() {
     env_logger::init();
     log::info!("r1-panel starting (Rust framebuffer renderer)");
@@ -57,9 +61,11 @@ fn main() {
 
     log::info!("Entering main loop");
 
-    // Draw initial frame
-    let mut data = metrics::collect();
-    let metric_updates = metrics_worker::spawn(running.clone());
+    // Draw the initial frame from default data, before any external probe runs.
+    // `metrics::collect()` shells out to smartctl/docker/virsh/systemctl; when
+    // one of those wedged, the process blocked here forever and the panel
+    // stayed dark for days while systemd still reported the unit healthy.
+    let mut data = metrics::SystemData::default();
     let mut page = view::Page::Overview;
     let mut scroll = [0i32; 4];
     let mut overlay = view::Overlay::None;
@@ -80,6 +86,13 @@ fn main() {
     display.present();
     display.poll_flip_events();
     capture_frame(&render);
+
+    // Start the collectors only once a frame is already on screen. The first
+    // fast sample lands within ~500 ms and the slow inventory within ~5 s, and
+    // every external command is now bounded by `metrics::CMD_TIMEOUT`.
+    let metric_updates = metrics_worker::spawn(running.clone());
+    let mut last_sample = std::time::Instant::now();
+    let mut watchdog_fired = false;
 
     while running.load(Ordering::SeqCst) {
         let loop_started = std::time::Instant::now();
@@ -327,6 +340,7 @@ fn main() {
         while let Ok(fast) = metric_updates.fast.try_recv() {
             data.apply_fast(fast);
             dynamic_redraw_pending = true;
+            last_sample = std::time::Instant::now();
         }
         while let Ok(slow) = metric_updates.slow.try_recv() {
             data.apply_slow(slow);
@@ -341,6 +355,19 @@ fn main() {
             }
             full_redraw_pending = true;
             dynamic_redraw_pending = false;
+            last_sample = std::time::Instant::now();
+        }
+
+        // Liveness watchdog: the fast worker samples every 500 ms, so a long
+        // silence means the collectors are wedged. Exit instead of showing
+        // stale values forever; the unit restarts on its own.
+        if last_sample.elapsed() >= WATCHDOG_TIMEOUT {
+            log::error!(
+                "no metric samples for {:.0}s; exiting so the panel can restart",
+                last_sample.elapsed().as_secs_f64()
+            );
+            watchdog_fired = true;
+            break;
         }
         if !touch_active && !inertia_active && swipe_anim.is_none() {
             render.set_framebuffer(display.fb_ptr());
@@ -377,6 +404,13 @@ fn main() {
     }
 
     log::info!("r1-panel shutting down");
+    if watchdog_fired {
+        // Release the DRM buffers and background threads before reporting the
+        // failure, so the restart starts from a clean display state.
+        drop(render);
+        drop(display);
+        std::process::exit(1);
+    }
 }
 
 fn screenshot_path() -> Option<PathBuf> {
