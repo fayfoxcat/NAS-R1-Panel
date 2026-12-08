@@ -121,6 +121,7 @@ impl Renderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn rgba_image(&self, x: i32, y: i32, width: u32, height: u32, pixels: &[u8]) {
         debug_assert_eq!(pixels.len(), (width * height * 4) as usize);
         for row in 0..height as usize {
@@ -193,6 +194,209 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn rounded_rect_bordered(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        radius: i32,
+        fill: u32,
+        border: u32,
+    ) {
+        if width < 3 || height < 3 {
+            self.rounded_rect(x, y, width, height, radius, border);
+            return;
+        }
+        if radius <= 1 {
+            self.rect(x, y, width, height, border);
+            self.rect(x + 1, y + 1, width - 2, height - 2, fill);
+            return;
+        }
+
+        let radius = radius.min(width as i32 / 2).min(height as i32 / 2).max(2);
+        let diameter = radius * 2;
+        let straight_w = width.saturating_sub(diameter as u32);
+        let straight_h = height.saturating_sub(diameter as u32);
+
+        self.rect(x + radius, y + 1, straight_w, height - 2, fill);
+        self.rect(x + 1, y + radius, width - 2, straight_h, fill);
+        self.rect(x + radius, y, straight_w, 1, border);
+        self.rect(x + radius, y + height as i32 - 1, straight_w, 1, border);
+        self.rect(x, y + radius, 1, straight_h, border);
+        self.rect(x + width as i32 - 1, y + radius, 1, straight_h, border);
+
+        let right = x + width as i32 - 1;
+        let bottom = y + height as i32 - 1;
+        for row in 0..radius {
+            let dy = radius as f64 - row as f64 - 0.5;
+            for col in 0..radius {
+                let dx = radius as f64 - col as f64 - 0.5;
+                let dist = dx.hypot(dy);
+                let outer = (radius as f64 + 0.5 - dist).clamp(0.0, 1.0);
+                if outer <= 0.0 {
+                    continue;
+                }
+                let inner = (radius as f64 - 0.5 - dist).clamp(0.0, 1.0);
+                let pixel_color = lerp_color(border, fill, inner / outer);
+                let alpha = (outer * 255.0).round() as u8;
+                self.blend_pixel(x + col, y + row, pixel_color, alpha);
+                self.blend_pixel(right - col, y + row, pixel_color, alpha);
+                self.blend_pixel(x + col, bottom - row, pixel_color, alpha);
+                self.blend_pixel(right - col, bottom - row, pixel_color, alpha);
+            }
+        }
+    }
+
+    pub(crate) fn rounded_progress_bar(
+        &self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        radius: i32,
+        percent: f64,
+        track: u32,
+        border: u32,
+        fill: u32,
+    ) {
+        self.rounded_rect_bordered(x, y, width, height, radius, track, border);
+        if percent <= 0.0 || width < 4 || height < 4 {
+            return;
+        }
+        let inner_w = (width - 2) as i32;
+        let inner_h = (height - 2) as i32;
+        let fill_w = ((inner_w as f64 * percent.clamp(0.0, 100.0) / 100.0).round() as i32)
+            .max(6)
+            .min(inner_w);
+        let r = (radius - 1).min(inner_w / 2).min(inner_h / 2).max(0) as f64;
+        let half_w = inner_w as f64 * 0.5;
+        let half_h = inner_h as f64 * 0.5;
+        for row in 0..inner_h {
+            let dy = (row as f64 + 0.5 - half_h).abs() - (half_h - r);
+            for col in 0..fill_w {
+                let dx = (col as f64 + 0.5 - half_w).abs() - (half_w - r);
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(x + 1 + col, y + 1 + row, fill, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn circle_aa(&self, cx: f64, cy: f64, radius: f64, color: u32) {
+        if radius <= 0.0 {
+            return;
+        }
+        let min_x = (cx - radius - 1.0).floor() as i32;
+        let max_x = (cx + radius + 1.0).ceil() as i32;
+        let min_y = (cy - radius - 1.0).floor() as i32;
+        let max_y = (cy + radius + 1.0).ceil() as i32;
+        for py in min_y..=max_y {
+            let dy = py as f64 + 0.5 - cy;
+            for px in min_x..=max_x {
+                let dx = px as f64 + 0.5 - cx;
+                let cov = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn line_aa(&self, x0: f64, y0: f64, x1: f64, y1: f64, thickness: f64, color: u32) {
+        let half_t = (thickness * 0.5).max(0.5);
+        let pad = half_t + 1.5;
+        let min_x = (x0.min(x1) - pad).floor() as i32;
+        let max_x = (x0.max(x1) + pad).ceil() as i32;
+        let min_y = (y0.min(y1) - pad).floor() as i32;
+        let max_y = (y0.max(y1) + pad).ceil() as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        for py in min_y..=max_y {
+            let py_c = py as f64 + 0.5;
+            for px in min_x..=max_x {
+                let px_c = px as f64 + 0.5;
+                let t = if len_sq > 1e-9 {
+                    (((px_c - x0) * vx + (py_c - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = (px_c - (x0 + vx * t)).hypot(py_c - (y0 + vy * t));
+                let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ring_arc(
+        &self,
+        cx: f64,
+        cy: f64,
+        radius: f64,
+        thickness: f64,
+        start_deg: f64,
+        sweep_deg: f64,
+        color: u32,
+    ) {
+        let sweep_deg = sweep_deg.clamp(0.0, 360.0);
+        if sweep_deg <= 0.0 || radius <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let half_t = thickness * 0.5;
+        let r_mid = (radius - half_t).max(0.5);
+        let pad = radius + 1.5;
+        let min_x = (cx - pad).floor() as i32;
+        let max_x = (cx + pad).ceil() as i32;
+        let min_y = (cy - pad).floor() as i32;
+        let max_y = (cy + pad).ceil() as i32;
+
+        if sweep_deg >= 359.99 {
+            for py in min_y..=max_y {
+                let dy = py as f64 + 0.5 - cy;
+                for px in min_x..=max_x {
+                    let dx = px as f64 + 0.5 - cx;
+                    let dist = (dx.hypot(dy) - r_mid).abs();
+                    let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mid_rad = (start_deg + sweep_deg * 0.5).to_radians();
+        let half_a = (sweep_deg * 0.5).to_radians();
+        let cos_m = mid_rad.cos();
+        let sin_m = mid_rad.sin();
+        let end_x = r_mid * half_a.cos();
+        let end_y = r_mid * half_a.sin();
+
+        for py in min_y..=max_y {
+            let dy = py as f64 + 0.5 - cy;
+            for px in min_x..=max_x {
+                let dx = px as f64 + 0.5 - cx;
+                let lx = dx * cos_m + dy * sin_m;
+                let ly = (-dx * sin_m + dy * cos_m).abs();
+                let dist = if ly.atan2(lx) <= half_a {
+                    (lx.hypot(ly) - r_mid).abs()
+                } else {
+                    (lx - end_x).hypot(ly - end_y)
+                };
+                let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn ring(
         &self,
         cx: i32,
@@ -202,51 +406,15 @@ impl Renderer {
         percent: f64,
         color: u32,
     ) {
-        let sweep = percent.clamp(0.0, 100.0) / 100.0 * std::f64::consts::TAU;
-        let inner = radius - thickness;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let distance = (dx as f64).hypot(dy as f64);
-                let coverage = (radius as f64 + 0.5 - distance)
-                    .min(distance - inner as f64 + 0.5)
-                    .clamp(0.0, 1.0);
-                if coverage <= 0.0 {
-                    continue;
-                }
-                // SVG circles start their dash at 3 o'clock and advance clockwise.
-                let mut angle = (dy as f64).atan2(dx as f64);
-                if angle < 0.0 {
-                    angle += std::f64::consts::TAU;
-                }
-                if angle <= sweep {
-                    self.blend_pixel(cx + dx, cy + dy, color, (coverage * 255.0).round() as u8);
-                }
-            }
-        }
-        if percent > 0.0 && percent < 100.0 {
-            let cap_radius = (thickness / 2).max(1);
-            let diameter = (cap_radius * 2) as u32;
-            let path_radius = radius as f64 - thickness as f64 / 2.0;
-            let start_x = cx + path_radius.round() as i32;
-            let end_x = cx + (path_radius * sweep.cos()).round() as i32;
-            let end_y = cy + (path_radius * sweep.sin()).round() as i32;
-            self.rounded_rect(
-                start_x - cap_radius,
-                cy - cap_radius,
-                diameter,
-                diameter,
-                cap_radius,
-                color,
-            );
-            self.rounded_rect(
-                end_x - cap_radius,
-                end_y - cap_radius,
-                diameter,
-                diameter,
-                cap_radius,
-                color,
-            );
-        }
+        self.ring_arc(
+            cx as f64,
+            cy as f64,
+            radius as f64,
+            thickness as f64,
+            -90.0,
+            percent.clamp(0.0, 100.0) / 100.0 * 360.0,
+            color,
+        );
     }
 
     pub(crate) fn text(&self, x: i32, y: i32, text: &str, scale: u32, color: u32) {
@@ -276,21 +444,40 @@ impl Renderer {
             let glyph_x = pen_x.round() as i32 + glyph.metrics.xmin;
             let glyph_y = baseline - glyph.metrics.height as i32 - glyph.metrics.ymin;
             for row in 0..glyph.metrics.height {
-                for col in 0..glyph.metrics.width {
-                    let glyph_alpha = glyph.bitmap[row * glyph.metrics.width + col];
-                    self.blend_pixel(
-                        glyph_x + col as i32,
-                        glyph_y + row as i32,
-                        color,
-                        glyph_alpha,
-                    );
-                    if bold && glyph_alpha > 0 {
-                        self.blend_pixel(
-                            glyph_x + col as i32 + 1,
-                            glyph_y + row as i32,
-                            color,
-                            glyph_alpha,
-                        );
+                let row_start = row * glyph.metrics.width;
+                if bold {
+                    for col in 0..=glyph.metrics.width {
+                        let cur = if col < glyph.metrics.width {
+                            glyph.bitmap[row_start + col]
+                        } else {
+                            0
+                        };
+                        let prev = if col > 0 {
+                            ((glyph.bitmap[row_start + col - 1] as u16 * 192 + 127) / 255) as u8
+                        } else {
+                            0
+                        };
+                        let alpha = cur.max(prev);
+                        if alpha > 0 {
+                            self.blend_pixel(
+                                glyph_x + col as i32,
+                                glyph_y + row as i32,
+                                color,
+                                alpha,
+                            );
+                        }
+                    }
+                } else {
+                    for col in 0..glyph.metrics.width {
+                        let glyph_alpha = glyph.bitmap[row_start + col];
+                        if glyph_alpha > 0 {
+                            self.blend_pixel(
+                                glyph_x + col as i32,
+                                glyph_y + row as i32,
+                                color,
+                                glyph_alpha,
+                            );
+                        }
                     }
                 }
             }
@@ -318,6 +505,7 @@ impl Renderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn text_right(&self, right: i32, y: i32, text: &str, scale: u32, color: u32) {
         self.text(
             right - self.text_width(text, scale) as i32,
@@ -328,10 +516,47 @@ impl Renderer {
         );
     }
 
+    #[allow(dead_code)]
     pub(crate) fn text_center(&self, center: i32, y: i32, text: &str, scale: u32, color: u32) {
         self.text(
             center - self.text_width(text, scale) as i32 / 2,
             y,
+            text,
+            scale,
+            color,
+        );
+    }
+
+    pub(crate) fn text_center_in_rect(
+        &self,
+        center: i32,
+        rect_y: i32,
+        rect_height: i32,
+        text: &str,
+        scale: u32,
+        color: u32,
+    ) {
+        self.text(
+            center - self.text_width(text, scale) as i32 / 2,
+            self.vertical_text_origin(rect_y, rect_height, text, scale),
+            text,
+            scale,
+            color,
+        );
+    }
+
+    pub(crate) fn text_right_in_rect(
+        &self,
+        right: i32,
+        rect_y: i32,
+        rect_height: i32,
+        text: &str,
+        scale: u32,
+        color: u32,
+    ) {
+        self.text(
+            right - self.text_width(text, scale) as i32,
+            self.vertical_text_origin(rect_y, rect_height, text, scale),
             text,
             scale,
             color,
@@ -442,6 +667,7 @@ impl Renderer {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn text_center_bold(&self, center: i32, y: i32, text: &str, scale: u32, color: u32) {
         self.text_bold(
             center - self.text_width(text, scale) as i32 / 2,
@@ -529,6 +755,16 @@ impl Renderer {
     pub(crate) fn set_origin_x(&self, x: i32) {
         self.origin_x.set(x);
     }
+}
+
+fn lerp_color(a: u32, b: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f64;
+        let cb = ((b >> shift) & 0xff) as f64;
+        ((ca + (cb - ca) * t).round() as u32) << shift
+    };
+    mix(16) | mix(8) | mix(0)
 }
 
 fn font_size(scale: u32) -> f32 {

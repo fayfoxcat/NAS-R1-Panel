@@ -2,10 +2,13 @@ use crate::metrics::{DiskHealth, NetworkIface, SystemData};
 use crate::render::Renderer;
 
 const BG: u32 = 0x000A0E14;
-const CARD: u32 = 0x00151B26;
-const CARD_ALT: u32 = 0x001C2532;
-const LINE: u32 = 0x002A3441;
+const CARD: u32 = 0x00131924;
+const CARD_ALT: u32 = 0x001A2332;
+const TRACK: u32 = 0x001F2A3A;
+const LINE: u32 = 0x00263140;
+const DIVIDER: u32 = 0x001F2937;
 const TEXT: u32 = 0x00E6EDF3;
+const TEXT_MUTED: u32 = 0x009AA6B6;
 const DIM: u32 = 0x007D8896;
 const GREEN: u32 = 0x003FB950;
 const YELLOW: u32 = 0x00E3B341;
@@ -14,6 +17,10 @@ const RED: u32 = 0x00F85149;
 const BLUE: u32 = 0x0058A6FF;
 const PURPLE: u32 = 0x00BC8CFF;
 const CYAN: u32 = 0x0039D2C0;
+const REBOOT_BG: u32 = 0x00D97720;
+const REBOOT_BORDER: u32 = 0x00F29A4B;
+const SHUTDOWN_BG: u32 = 0x00D63C38;
+const SHUTDOWN_BORDER: u32 = 0x00F06460;
 
 const PAGE_PADDING_X: i32 = 14;
 const PAGE_WIDTH: i32 = 348;
@@ -240,23 +247,25 @@ fn draw_header(renderer: &Renderer, data: &SystemData, page: Page, offset: i32) 
         Page::Vms => (UiIcon::Monitor, "虚拟机"),
         Page::Power => (UiIcon::Warning, "电源操作"),
     };
+    let band_y = HEADER_Y + offset;
+    let band_h = 56;
     draw_icon(
         renderer,
         icon,
-        PAGE_PADDING_X,
-        HEADER_Y + 4 + offset,
-        44,
+        PAGE_PADDING_X + 2,
+        band_y + (band_h - 40) / 2,
+        40,
         CYAN,
     );
-    renderer.text_bold(74, HEADER_Y + 1 + offset, title, 8, CYAN);
+    renderer.text_bold_in_rect(72, band_y, band_h, title, 8, CYAN);
     if page == Page::Overview {
         let uptime = format!(
             "{}天 {}时 {}分",
             data.uptime.days, data.uptime.hours, data.uptime.minutes
         );
-        renderer.text_right(362, HEADER_Y + 14 + offset, &uptime, 4, DIM);
+        renderer.text_right_in_rect(362, band_y, band_h, &uptime, 4, TEXT_MUTED);
     }
-    renderer.rect(PAGE_PADDING_X, 75 + offset, PAGE_WIDTH as u32, 2, LINE);
+    renderer.rect(PAGE_PADDING_X, 75 + offset, PAGE_WIDTH as u32, 1, LINE);
 }
 
 fn draw_overview(renderer: &Renderer, data: &SystemData, offset: i32) {
@@ -307,17 +316,34 @@ fn draw_gauge(
 ) {
     card(renderer, x, y, 169, GAUGE_HEIGHT as u32, LINE);
     let center = x + 84;
-    renderer.ring(center, y + 88, 70, 12, 100.0, LINE);
-    renderer.ring(center, y + 88, 70, 12, percent, color);
-    renderer.text_center_bold(
+    renderer.ring_arc(
+        center as f64,
+        (y + 88) as f64,
+        70.0,
+        12.0,
+        -90.0,
+        360.0,
+        TRACK,
+    );
+    renderer.ring_arc(
+        center as f64,
+        (y + 88) as f64,
+        70.0,
+        12.0,
+        -90.0,
+        percent.clamp(0.0, 100.0) * 3.6,
+        color,
+    );
+    renderer.text_center_bold_in_rect(
         center,
-        y + 62,
+        y + 53,
+        38,
         &format!("{:.0}", percent.clamp(0.0, 100.0)),
         5,
         TEXT,
     );
-    renderer.text_center_bold(center, y + 101, label, 1, DIM);
-    renderer.text_center(center, y + 171, detail, 1, DIM);
+    renderer.text_center_bold_in_rect(center, y + 95, 28, label, 1, DIM);
+    renderer.text_center_in_rect(center, y + 166, 30, detail, 1, TEXT_MUTED);
 }
 
 fn draw_network(renderer: &Renderer, data: &SystemData, y: i32) {
@@ -329,34 +355,32 @@ fn draw_network(renderer: &Renderer, data: &SystemData, y: i32) {
         NETWORK_HEIGHT as u32,
         LINE,
     );
-    draw_icon(renderer, UiIcon::Network, 31, y + 18, 30, BLUE);
-    renderer.text_bold(73, y + 15, "网络", 5, BLUE);
+    block_header(renderer, y, UiIcon::Network, "网络", BLUE);
 
     let network = pick_net(&data.network);
     if let Some(network) = network {
-        renderer.text_bold(
-            137,
-            y + 15,
-            &fit_text(renderer, &network.name, 5, 205),
-            5,
-            BLUE,
-        );
+        let iface = fit_text(renderer, &network.name, 3, 188);
+        let iface_w = renderer.text_width(&iface, 3) as i32 + 20;
+        renderer.rounded_rect_bordered(138, y + 17, iface_w as u32, 30, 8, CARD_ALT, DIVIDER);
+        renderer.text_center_bold_in_rect(138 + iface_w / 2, y + 17, 30, &iface, 3, TEXT_MUTED);
     }
-    renderer.rounded_rect(
+    renderer.rounded_rect_bordered(
         30,
         y + NETWORK_SPEED_Y,
         152,
         NETWORK_SPEED_HEIGHT as u32,
         12,
         CARD_ALT,
+        DIVIDER,
     );
-    renderer.rounded_rect(
+    renderer.rounded_rect_bordered(
         194,
         y + NETWORK_SPEED_Y,
         152,
         NETWORK_SPEED_HEIGHT as u32,
         12,
         CARD_ALT,
+        DIVIDER,
     );
     let (rx, tx, ip) = if let Some(network) = network {
         (
@@ -390,9 +414,17 @@ fn draw_network(renderer: &Renderer, data: &SystemData, y: i32) {
         tx,
         ORANGE,
     );
-    renderer.rect(30, y + NETWORK_DIVIDER_Y, 316, 1, LINE);
-    renderer.rounded_rect(30, y + NETWORK_IP_Y, 38, NETWORK_IP_HEIGHT as u32, 6, CYAN);
-    renderer.text_center_bold_in_rect(49, y + NETWORK_IP_Y, NETWORK_IP_HEIGHT, "IP", 2, BG);
+    renderer.rect(30, y + NETWORK_DIVIDER_Y, 316, 1, DIVIDER);
+    renderer.rounded_rect_bordered(
+        30,
+        y + NETWORK_IP_Y,
+        38,
+        NETWORK_IP_HEIGHT as u32,
+        8,
+        0x00122E33,
+        0x00235C63,
+    );
+    renderer.text_center_bold_in_rect(49, y + NETWORK_IP_Y, NETWORK_IP_HEIGHT, "IP", 2, CYAN);
     renderer.text_in_rect(
         78,
         y + NETWORK_IP_Y,
@@ -413,24 +445,30 @@ fn draw_speed(
     speed: f64,
     arrow_color: u32,
 ) {
-    // The ↑/↓ glyphs render much narrower than their font advance, so the
-    // arrow width is a measured constant instead of text_width().
-    const ARROW_W: i32 = 16;
-    const GAP: i32 = 10;
-    const VALUE_SCALE: u32 = 3;
+    const ARROW_RIGHT: i32 = 19;
+    const GAP: i32 = 6;
+    const VALUE_SCALE: u32 = 2;
     let (number, unit) = split_speed(speed);
-    // Arrow stays fixed at the left of the box.
-    let arrow_x = box_x + 12;
-    renderer.text_in_rect(arrow_x, box_y, box_height, arrow, 7, arrow_color);
+    // Crisp vector arrow fixed at the left of the box, vertically centered.
+    let arrow_cx = box_x as f64 + 14.0;
+    let cy = box_y as f64 + box_height as f64 * 0.5;
+    let top = cy - 8.0;
+    let bot = cy + 8.0;
+    renderer.line_aa(arrow_cx, top, arrow_cx, bot, 2.3, arrow_color);
+    if arrow == "↓" {
+        renderer.line_aa(arrow_cx - 4.6, bot - 4.8, arrow_cx, bot, 2.3, arrow_color);
+        renderer.line_aa(arrow_cx + 4.6, bot - 4.8, arrow_cx, bot, 2.3, arrow_color);
+    } else {
+        renderer.line_aa(arrow_cx - 4.6, top + 4.8, arrow_cx, top, 2.3, arrow_color);
+        renderer.line_aa(arrow_cx + 4.6, top + 4.8, arrow_cx, top, 2.3, arrow_color);
+    }
     // Unit is fixed at the right of the box, the number right-aligned to it.
     let unit_w = renderer.text_width(&unit, VALUE_SCALE) as i32;
-    let unit_x = box_x + box_width - 10 - unit_w;
+    let unit_x = box_x + box_width - 8 - unit_w;
     let number_w = renderer.text_width(&number, VALUE_SCALE) as i32;
-    let number_x = (unit_x - GAP - number_w).max(arrow_x + ARROW_W + GAP);
-    // Scale 3 is two steps smaller than the former scale 5. The extra top
-    // offset centers the smaller value/unit pair with the larger arrow glyph.
+    let number_x = (unit_x - GAP - number_w).max(box_x + ARROW_RIGHT + GAP);
     renderer.text_bold_in_rect(number_x, box_y, box_height, &number, VALUE_SCALE, TEXT);
-    renderer.text_in_rect(unit_x, box_y, box_height, &unit, VALUE_SCALE, TEXT);
+    renderer.text_in_rect(unit_x, box_y, box_height, &unit, VALUE_SCALE, TEXT_MUTED);
 }
 
 fn draw_storage(renderer: &Renderer, data: &SystemData, y: i32) {
@@ -443,11 +481,11 @@ fn draw_storage(renderer: &Renderer, data: &SystemData, y: i32) {
         height as u32,
         LINE,
     );
-    draw_icon(renderer, UiIcon::Storage, 31, y + 18, 30, BLUE);
-    renderer.text_bold(73, y + 15, "存储", 5, BLUE);
+    block_header(renderer, y, UiIcon::Storage, "存储", BLUE);
+    renderer.rect(30, y + 58, 316, 1, DIVIDER);
     let mut row_y = y + 59;
     if data.disks.is_empty() {
-        renderer.text_center(188, row_y + 40, "无数据", 5, DIM);
+        renderer.text_center_in_rect(188, y + 58, height - 58, "无数据", 4, DIM);
         return;
     }
     for (index, disk) in data.disks.iter().enumerate() {
@@ -461,43 +499,52 @@ fn draw_storage(renderer: &Renderer, data: &SystemData, y: i32) {
 
 fn draw_disk(renderer: &Renderer, disk: &DiskHealth, y: i32, separator: bool) {
     if separator {
-        renderer.rect(30, y, 316, 1, LINE);
+        renderer.rect(30, y, 316, 1, DIVIDER);
     }
     let title = if disk.model.trim().is_empty() {
         disk.name.as_str()
     } else {
         disk.model.as_str()
     };
-    renderer.text_bold_in_rect(30, y + 1, 38, &fit_text(renderer, title, 3, 316), 3, TEXT);
+    renderer.text_bold_in_rect(30, y + 8, 32, &fit_text(renderer, title, 3, 316), 3, TEXT);
 
-    let (type_label, type_bg, type_fg) = if disk.disk_type == "emmc" {
-        ("eMMC", 0x001A2A3A, BLUE)
+    let (type_label, type_bg, type_border, type_fg) = if disk.disk_type == "emmc" {
+        ("eMMC", 0x00142538, 0x00234466, BLUE)
     } else if disk.role == "ssd" || disk.disk_type == "nvme" || disk.disk_type == "ssd" {
-        ("SSD", 0x001A3A2A, GREEN)
+        ("SSD", 0x00132C1E, 0x00225438, GREEN)
     } else if disk.role == "hdd" {
-        ("HDD", 0x003A2A1A, ORANGE)
+        ("HDD", 0x00302114, 0x005A3B20, ORANGE)
     } else {
-        ("DISK", 0x001A3A2A, GREEN)
+        ("DISK", 0x00132C1E, 0x00225438, GREEN)
     };
     let mut badge_x = 30;
     badge_x += badge(
         renderer,
         badge_x,
-        y + 49,
+        y + 46,
         &format!("{} {}", type_label, disk.size),
         type_bg,
+        type_border,
         type_fg,
     );
     if let Some(health) = &disk.health {
-        let (label, bg, fg) = match health.to_ascii_uppercase().as_str() {
-            "PASSED" => ("正常", 0x0014331C, GREEN),
-            "WARNING" => ("注意", 0x003A3417, YELLOW),
-            _ => ("告警", 0x003A1717, RED),
+        let (label, bg, border, fg) = match health.to_ascii_uppercase().as_str() {
+            "PASSED" => ("正常", 0x00122B1B, 0x00225432, GREEN),
+            "WARNING" => ("注意", 0x00302A13, 0x005C4F20, YELLOW),
+            _ => ("告警", 0x00321517, 0x0062272A, RED),
         };
-        badge_x += badge(renderer, badge_x, y + 49, label, bg, fg);
+        badge_x += badge(renderer, badge_x, y + 46, label, bg, border, fg);
     }
     if disk.role == "system" {
-        badge(renderer, badge_x, y + 49, "系统", 0x001A2A3A, CYAN);
+        badge(
+            renderer,
+            badge_x,
+            y + 46,
+            "系统",
+            0x00122A2E,
+            0x00205259,
+            CYAN,
+        );
     }
 
     let mut meta = Vec::new();
@@ -518,18 +565,26 @@ fn draw_disk(renderer: &Renderer, disk: &DiskHealth, y: i32, separator: bool) {
     }
     renderer.text_in_rect(
         30,
-        y + 75,
-        38,
+        y + 82,
+        34,
         &fit_text(renderer, &meta.join(" · "), 3, 316),
         3,
-        DIM,
+        TEXT_MUTED,
     );
 
     if !disk.mounts.is_empty() {
         let (percent, usage) = aggregate_usage(disk);
-        renderer.rounded_rect(30, y + 126, 316, 40, 10, LINE);
-        let fill = (316.0 * percent.clamp(0.0, 100.0) / 100.0).round() as u32;
-        renderer.rounded_rect(30, y + 126, fill.max(5), 40, 10, bar_color(percent));
+        renderer.rounded_progress_bar(
+            30,
+            y + 126,
+            316,
+            40,
+            10,
+            percent,
+            TRACK,
+            DIVIDER,
+            bar_color(percent),
+        );
         renderer.text_right_bold_in_rect(332, y + 126, 40, &usage, 2, TEXT);
     }
 }
@@ -579,9 +634,10 @@ fn draw_service_block(renderer: &Renderer, data: &SystemData, y: i32) {
         height as u32,
         LINE,
     );
-    block_header(renderer, y, UiIcon::Core, "核心服务");
+    block_header(renderer, y, UiIcon::Core, "核心服务", BLUE);
+    renderer.rect(30, y + 58, 316, 1, DIVIDER);
     if data.services.is_empty() {
-        renderer.text_center(188, y + 88, "无数据", 5, DIM);
+        renderer.text_center_in_rect(188, y + 58, height - 58, "无数据", 4, DIM);
         return;
     }
     for (index, service) in data.services.iter().enumerate() {
@@ -590,19 +646,19 @@ fn draw_service_block(renderer: &Renderer, data: &SystemData, y: i32) {
             continue;
         }
         if index > 0 {
-            renderer.rect(30, row_y, 316, 1, LINE);
+            renderer.rect(30, row_y, 316, 1, DIVIDER);
         }
         renderer.text_bold_in_rect(
             30,
             row_y + 1,
             SERVICE_ROW_HEIGHT - 2,
-            &fit_text(renderer, &service.name, 5, 222),
+            &fit_text(renderer, &service.name, 5, 210),
             5,
             TEXT,
         );
         status_tag(
             renderer,
-            row_y + 12,
+            row_y + (SERVICE_ROW_HEIGHT - 38) / 2,
             if service.active { "活跃" } else { "停用" },
             service.active,
         );
@@ -619,9 +675,10 @@ fn draw_docker_block(renderer: &Renderer, data: &SystemData, y: i32) {
         height as u32,
         LINE,
     );
-    block_header(renderer, y, UiIcon::Docker, "Docker");
+    block_header(renderer, y, UiIcon::Docker, "Docker", BLUE);
+    renderer.rect(30, y + 58, 316, 1, DIVIDER);
     if data.docker.is_empty() {
-        renderer.text_center(188, y + 88, "无容器", 5, DIM);
+        renderer.text_center_in_rect(188, y + 58, height - 58, "无容器", 4, DIM);
         return;
     }
     for (index, container) in data.docker.iter().enumerate() {
@@ -631,13 +688,13 @@ fn draw_docker_block(renderer: &Renderer, data: &SystemData, y: i32) {
         }
         let running = container.state.eq_ignore_ascii_case("running");
         if index > 0 {
-            renderer.rect(30, row_y, 316, 1, LINE);
+            renderer.rect(30, row_y, 316, 1, DIVIDER);
         }
         renderer.text_bold_in_rect(
             30,
             row_y,
             DOCKER_ROW_HEIGHT,
-            &fit_text(renderer, &container.names, 5, 222),
+            &fit_text(renderer, &container.names, 5, 210),
             5,
             TEXT,
         );
@@ -660,9 +717,10 @@ fn draw_vm_block(renderer: &Renderer, data: &SystemData, y: i32) {
         height as u32,
         LINE,
     );
-    block_header(renderer, y, UiIcon::Monitor, "虚拟机");
+    block_header(renderer, y, UiIcon::Monitor, "虚拟机", BLUE);
+    renderer.rect(30, y + 58, 316, 1, DIVIDER);
     if data.vms.is_empty() {
-        renderer.text_center(188, y + 88, "无虚拟机", 5, DIM);
+        renderer.text_center_in_rect(188, y + 58, height - 58, "无虚拟机", 4, DIM);
         return;
     }
     for (index, vm) in data.vms.iter().enumerate() {
@@ -672,21 +730,28 @@ fn draw_vm_block(renderer: &Renderer, data: &SystemData, y: i32) {
         }
         let running = vm.state.eq_ignore_ascii_case("running");
         if index > 0 {
-            renderer.rect(30, row_y, 316, 1, LINE);
+            renderer.rect(30, row_y, 316, 1, DIVIDER);
         }
         renderer.text_bold_in_rect(
             30,
-            row_y + 1,
+            row_y + 10,
             38,
-            &fit_text(renderer, &vm.name, 5, 222),
+            &fit_text(renderer, &vm.name, 5, 200),
             5,
             TEXT,
         );
-        renderer.text_in_rect(30, row_y + 39, 38, &format!("ID {}", vm.id), 2, DIM);
+        renderer.text_in_rect(30, row_y + 48, 32, &format!("ID {}", vm.id), 2, TEXT_MUTED);
+        let state_label = if running {
+            "运行"
+        } else if vm.state.eq_ignore_ascii_case("shut off") {
+            "停止"
+        } else {
+            &vm.state
+        };
         status_tag(
             renderer,
-            row_y + 18,
-            if running { "运行" } else { &vm.state },
+            row_y + (VM_ROW_HEIGHT - 38) / 2,
+            state_label,
             running,
         );
     }
@@ -699,20 +764,22 @@ fn draw_power_block(renderer: &Renderer, y: i32) {
         y,
         PAGE_WIDTH as u32,
         POWER_BLOCK_HEIGHT as u32,
-        RED,
+        0x0056292D,
     );
-    block_header(renderer, y, UiIcon::Warning, "电源操作");
-    renderer.rounded_rect(30, y + 59, 316, 96, 16, ORANGE);
-    draw_icon(renderer, UiIcon::Restart, 126, y + 88, 34, 0x00DDE5EC);
-    renderer.text_center_bold(220, y + 86, "重启", 7, 0x00000000);
-    renderer.rounded_rect(30, y + 167, 316, 96, 16, RED);
-    draw_icon(renderer, UiIcon::Power, 130, y + 197, 30, TEXT);
-    renderer.text_center_bold(218, y + 194, "关机", 7, TEXT);
+    block_header(renderer, y, UiIcon::Warning, "电源操作", ORANGE);
+
+    renderer.rounded_rect_bordered(30, y + 59, 316, 96, 16, REBOOT_BG, REBOOT_BORDER);
+    draw_icon(renderer, UiIcon::Restart, 128, y + 91, 32, 0x00FFFFFF);
+    renderer.text_bold_in_rect(172, y + 59, 96, "重启", 7, 0x00FFFFFF);
+
+    renderer.rounded_rect_bordered(30, y + 167, 316, 96, 16, SHUTDOWN_BG, SHUTDOWN_BORDER);
+    draw_icon(renderer, UiIcon::Power, 128, y + 199, 32, 0x00FFFFFF);
+    renderer.text_bold_in_rect(172, y + 167, 96, "关机", 7, 0x00FFFFFF);
 }
 
-fn block_header(renderer: &Renderer, y: i32, icon: UiIcon, label: &str) {
-    draw_icon(renderer, icon, 31, y + 18, 30, BLUE);
-    renderer.text_bold(73, y + 15, label, 5, BLUE);
+fn block_header(renderer: &Renderer, y: i32, icon: UiIcon, label: &str, color: u32) {
+    draw_icon(renderer, icon, 30, y + 17, 30, color);
+    renderer.text_bold_in_rect(70, y + 17, 30, label, 5, color);
 }
 
 #[derive(Clone, Copy)]
@@ -730,224 +797,348 @@ enum UiIcon {
 }
 
 fn draw_icon(renderer: &Renderer, icon: UiIcon, x: i32, y: i32, size: i32, color: u32) {
-    let bitmap: Option<(u32, u32, &[u8])> = match icon {
-        UiIcon::Overview => Some((
-            50,
-            47,
-            include_bytes!("../assets/emoji/overview-50x47.rgba"),
-        )),
-        UiIcon::Settings => Some((
-            50,
-            47,
-            include_bytes!("../assets/emoji/settings-50x47.rgba"),
-        )),
-        UiIcon::Network => Some((35, 33, include_bytes!("../assets/emoji/network-35x33.rgba"))),
-        UiIcon::Storage => Some((35, 33, include_bytes!("../assets/emoji/storage-35x33.rgba"))),
-        UiIcon::Core => Some((35, 33, include_bytes!("../assets/emoji/core-35x33.rgba"))),
-        UiIcon::Docker => Some((35, 33, include_bytes!("../assets/emoji/docker-35x33.rgba"))),
-        UiIcon::Monitor => Some((35, 33, include_bytes!("../assets/emoji/monitor-35x33.rgba"))),
-        UiIcon::Warning => Some((35, 33, include_bytes!("../assets/emoji/warning-35x33.rgba"))),
-        UiIcon::Restart => Some((45, 42, include_bytes!("../assets/emoji/restart-45x42.rgba"))),
-        UiIcon::Power => None,
-    };
-    if let Some((width, height, pixels)) = bitmap {
-        renderer.rgba_image(x, y, width, height, pixels);
-        return;
-    }
-
-    let center_x = x + size / 2;
-    let center_y = y + size / 2;
+    let cx = x as f64 + size as f64 * 0.5;
+    let cy = y as f64 + size as f64 * 0.5;
+    let s = size as f64;
+    let stroke = (s * 0.09).max(2.0);
     match icon {
         UiIcon::Overview => {
-            renderer.rounded_rect(x, y, size as u32, size as u32, 2, 0x00E5EAF0);
-            renderer.rect(
-                x + 4,
-                y + 5,
-                (size - 8) as u32,
-                (size - 10) as u32,
-                0x00F8FAFC,
-            );
-            renderer.rect(x + 8, y + 22, 5, 12, GREEN);
-            renderer.rect(x + 17, y + 14, 5, 20, BLUE);
-            renderer.rect(x + 26, y + 18, 5, 16, RED);
-            renderer.rect(x + 5, y + 7, (size - 10) as u32, 3, DIM);
+            let pad = (s * 0.06).round() as i32;
+            let frame_s = (size - pad * 2) as u32;
+            renderer.rounded_rect_bordered(x + pad, y + pad, frame_s, frame_s, 8, CARD_ALT, color);
+            let bar_w = (size / 7).max(4) as u32;
+            let base_y = y + size * 78 / 100;
+            let bars = [
+                (x + size * 23 / 100, (size * 30 / 100).max(6), GREEN),
+                (x + size * 43 / 100, (size * 50 / 100).max(8), color),
+                (x + size * 63 / 100, (size * 39 / 100).max(7), BLUE),
+            ];
+            for (bx, bh, bc) in bars {
+                renderer.rounded_rect(bx, base_y - bh, bar_w, bh as u32, 2, bc);
+            }
         }
         UiIcon::Settings => {
-            let gear = 0x00AFC7D8;
-            renderer.ring(center_x, center_y, size * 3 / 10, size / 7, 100.0, gear);
-            renderer.ring(center_x, center_y, size / 9, size / 10, 100.0, BG);
-            let spoke = (size / 7).max(4) as u32;
-            renderer.rect(
-                center_x - spoke as i32 / 2,
-                y,
-                spoke,
-                (size / 5) as u32,
-                gear,
-            );
-            renderer.rect(
-                center_x - spoke as i32 / 2,
-                y + size * 4 / 5,
-                spoke,
-                (size / 5) as u32,
-                gear,
-            );
-            renderer.rect(
-                x,
-                center_y - spoke as i32 / 2,
-                (size / 5) as u32,
-                spoke,
-                gear,
-            );
-            renderer.rect(
-                x + size * 4 / 5,
-                center_y - spoke as i32 / 2,
-                (size / 5) as u32,
-                spoke,
-                gear,
-            );
-            let corner = (size / 5).max(7) as u32;
-            let far = x + size - corner as i32 - 3;
-            let low = y + 3;
-            let high = y + size - corner as i32 - 3;
-            renderer.rounded_rect(x + 3, low, corner, corner, 2, gear);
-            renderer.rounded_rect(far, low, corner, corner, 2, gear);
-            renderer.rounded_rect(x + 3, high, corner, corner, 2, gear);
-            renderer.rounded_rect(far, high, corner, corner, 2, gear);
+            let r_outer = s * 0.31;
+            let r_tooth_in = s * 0.27;
+            let r_tooth_out = s * 0.44;
+            let tooth_w = (s * 0.13).max(3.0);
+            for step in 0..8 {
+                let angle = (step as f64) * std::f64::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = angle.sin_cos();
+                renderer.line_aa(
+                    cx + r_tooth_in * cos_a,
+                    cy + r_tooth_in * sin_a,
+                    cx + r_tooth_out * cos_a,
+                    cy + r_tooth_out * sin_a,
+                    tooth_w,
+                    color,
+                );
+            }
+            renderer.ring_arc(cx, cy, r_outer, s * 0.13, 0.0, 360.0, color);
+            renderer.circle_aa(cx, cy, s * 0.12, BG);
         }
         UiIcon::Network => {
-            renderer.ring(center_x, center_y, size / 2 - 1, 2, 100.0, color);
-            renderer.ring(center_x, center_y, size / 4, 2, 100.0, color);
-            renderer.rect(x + 1, center_y - 1, (size - 2) as u32, 2, color);
-            renderer.rect(center_x - 1, y + 1, 2, (size - 2) as u32, color);
+            let r = s * 0.44;
+            renderer.ring_arc(cx, cy, r, 2.2, 0.0, 360.0, color);
+            renderer.line_aa(cx - r + 1.5, cy, cx + r - 1.5, cy, 1.8, color);
+            renderer.line_aa(cx, cy - r + 1.5, cx, cy + r - 1.5, 1.8, color);
+            let lat_y = r * 0.48;
+            let lat_x = (r * r - lat_y * lat_y).sqrt() - 1.2;
+            renderer.line_aa(cx - lat_x, cy - lat_y, cx + lat_x, cy - lat_y, 1.6, color);
+            renderer.line_aa(cx - lat_x, cy + lat_y, cx + lat_x, cy + lat_y, 1.6, color);
+            let rx = r * 0.44;
+            let ry = r - 1.0;
+            let segs = 14;
+            for i in 0..segs {
+                let t0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+                let t1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+                renderer.line_aa(
+                    cx + rx * t0.cos(),
+                    cy + ry * t0.sin(),
+                    cx + rx * t1.cos(),
+                    cy + ry * t1.sin(),
+                    1.6,
+                    color,
+                );
+            }
         }
         UiIcon::Storage => {
-            renderer.rounded_rect(x + 3, y, (size - 6) as u32, size as u32, 2, 0x00E5EAF0);
-            renderer.rect(x + 7, y + 3, (size - 14) as u32, (size / 3) as u32, DIM);
-            renderer.rect(x + 8, y + size * 2 / 3, (size - 16) as u32, 3, BLUE);
-            renderer.rounded_rect(x + size - 9, y + size - 8, 3, 3, 1, GREEN);
+            let bay_w = (size - 4) as u32;
+            let bay_h = ((size - 8) / 2).max(10) as u32;
+            let top_y = y + 3;
+            let bot_y = top_y + bay_h as i32 + 2;
+            for (by, led) in [(top_y, GREEN), (bot_y, CYAN)] {
+                renderer.rounded_rect_bordered(x + 2, by, bay_w, bay_h, 4, CARD_ALT, color);
+                let mid_y = by as f64 + bay_h as f64 * 0.5;
+                renderer.line_aa(
+                    x as f64 + 6.5,
+                    mid_y,
+                    x as f64 + s * 0.54,
+                    mid_y,
+                    1.8,
+                    color,
+                );
+                renderer.circle_aa(x as f64 + s - 7.5, mid_y, 2.1, led);
+            }
         }
         UiIcon::Core => {
-            for step in 0..size - 6 {
-                renderer.rect(x + 3 + step, y + 3 + step, 4, 4, color);
-                renderer.rect(x + size - 7 - step, y + 3 + step, 4, 4, 0x00AFC7D8);
+            let pad = 6;
+            let body = (size - pad * 2) as u32;
+            for offset in [-5.0, 0.0, 5.0] {
+                renderer.line_aa(
+                    cx + offset,
+                    y as f64 + 1.5,
+                    cx + offset,
+                    y as f64 + 5.5,
+                    2.0,
+                    color,
+                );
+                renderer.line_aa(
+                    cx + offset,
+                    y as f64 + s - 5.5,
+                    cx + offset,
+                    y as f64 + s - 1.5,
+                    2.0,
+                    color,
+                );
+                renderer.line_aa(
+                    x as f64 + 1.5,
+                    cy + offset,
+                    x as f64 + 5.5,
+                    cy + offset,
+                    2.0,
+                    color,
+                );
+                renderer.line_aa(
+                    x as f64 + s - 5.5,
+                    cy + offset,
+                    x as f64 + s - 1.5,
+                    cy + offset,
+                    2.0,
+                    color,
+                );
             }
-            renderer.rounded_rect(x, y, 10, 10, 5, color);
-            renderer.rounded_rect(x + size - 10, y, 10, 10, 2, 0x00AFC7D8);
-        }
-        UiIcon::Docker => {
+            renderer.rounded_rect_bordered(x + pad, y + pad, body, body, 4, CARD_ALT, color);
             renderer.rounded_rect(
-                x + 3,
-                y + size / 2,
-                (size - 6) as u32,
-                (size / 3) as u32,
-                size / 6,
+                x + 11,
+                y + 11,
+                (size - 22) as u32,
+                (size - 22) as u32,
+                2,
                 color,
             );
-            for row in 0..2 {
-                for col in 0..3 {
-                    renderer.rect(x + 7 + col * 6, y + 4 + row * 6, 4, 4, color);
+        }
+        UiIcon::Docker => {
+            let hull_y = y + size / 2 + 2;
+            let hull_w = (size - 8) as u32;
+            let hull_h = (size / 3).max(9) as u32;
+            renderer.rounded_rect(x + 3, hull_y, hull_w, hull_h, 5, color);
+            renderer.rect(x + 3, hull_y, hull_w.saturating_sub(2), 4, color);
+            renderer.line_aa(
+                x as f64 + s - 6.0,
+                hull_y as f64 + 3.0,
+                x as f64 + s - 2.0,
+                hull_y as f64 - 4.0,
+                2.5,
+                color,
+            );
+            for (row, start_col, cols) in [(0, 1, 2), (1, 0, 3)] {
+                for col in 0..cols {
+                    renderer.rounded_rect(
+                        x + 5 + (start_col + col) * 6,
+                        hull_y - 11 + row * 5,
+                        4,
+                        4,
+                        1,
+                        color,
+                    );
                 }
             }
-            renderer.rect(x + size - 7, y + size / 2 - 3, 6, 3, color);
         }
         UiIcon::Monitor => {
-            renderer.rounded_rect(x, y, size as u32, (size * 3 / 4) as u32, 2, 0x00CFD8DF);
-            renderer.rect(
-                x + 3,
-                y + 3,
-                (size - 6) as u32,
-                (size * 3 / 4 - 6) as u32,
-                0x00203848,
+            let screen_h = (size * 70 / 100) as u32;
+            renderer.rounded_rect_bordered(
+                x + 1,
+                y + 2,
+                (size - 2) as u32,
+                screen_h,
+                4,
+                0x00111D2B,
+                color,
             );
-            renderer.rect(center_x - 2, y + size * 3 / 4, 4, (size / 6) as u32, color);
-            renderer.rect(x + size / 4, y + size - 4, (size / 2) as u32, 3, color);
+            let inner_y = y as f64 + 2.0 + screen_h as f64 * 0.48;
+            renderer.line_aa(
+                x as f64 + s * 0.24,
+                inner_y - s * 0.08,
+                x as f64 + s * 0.36,
+                inner_y,
+                stroke * 0.75,
+                color,
+            );
+            renderer.line_aa(
+                x as f64 + s * 0.24,
+                inner_y + s * 0.08,
+                x as f64 + s * 0.36,
+                inner_y,
+                stroke * 0.75,
+                color,
+            );
+            renderer.line_aa(
+                x as f64 + s * 0.44,
+                inner_y + s * 0.08,
+                x as f64 + s * 0.68,
+                inner_y + s * 0.08,
+                stroke * 0.75,
+                color,
+            );
+            renderer.line_aa(
+                cx,
+                y as f64 + 2.0 + screen_h as f64,
+                cx,
+                y as f64 + s - 4.0,
+                stroke,
+                color,
+            );
+            renderer.line_aa(
+                cx - s * 0.26,
+                y as f64 + s - 3.5,
+                cx + s * 0.26,
+                y as f64 + s - 3.5,
+                stroke,
+                color,
+            );
         }
         UiIcon::Warning => {
-            for row in 0..size - 2 {
-                let width = (row * (size - 2) / (size - 2)).max(1);
-                renderer.rect(center_x - width / 2, y + row, width as u32, 1, YELLOW);
-            }
-            renderer.rect(center_x - 1, y + size / 3, 3, (size / 3) as u32, BG);
-            renderer.rounded_rect(center_x - 1, y + size * 3 / 4, 3, 3, 1, BG);
+            let top_y = y as f64 + s * 0.13;
+            let bot_y = y as f64 + s * 0.87;
+            let left_x = x as f64 + s * 0.07;
+            let right_x = x as f64 + s * 0.93;
+            renderer.line_aa(cx, top_y, left_x, bot_y, stroke, color);
+            renderer.line_aa(left_x, bot_y, right_x, bot_y, stroke, color);
+            renderer.line_aa(right_x, bot_y, cx, top_y, stroke, color);
+            renderer.line_aa(
+                cx,
+                y as f64 + s * 0.41,
+                cx,
+                y as f64 + s * 0.62,
+                stroke,
+                color,
+            );
+            renderer.circle_aa(cx, y as f64 + s * 0.75, (s * 0.055).max(1.6), color);
         }
         UiIcon::Restart => {
-            renderer.rounded_rect(x, y, size as u32, size as u32, 4, 0x00DDE5EC);
-            renderer.rounded_rect(x + 3, y + 3, (size - 6) as u32, (size - 6) as u32, 3, BLUE);
-            renderer.ring(center_x, center_y, size / 2 - 6, 3, 82.0, color);
-            renderer.rect(x + size - 12, y + 5, 7, 4, color);
-            renderer.rect(x + size - 8, y + 5, 4, 8, color);
+            let r = s * 0.42;
+            let t = 3.0;
+            renderer.ring_arc(cx, cy, r, t, -15.0, 293.0, color);
+            let r_mid = r - t * 0.5;
+            let tip_rad = 284.0_f64.to_radians();
+            let tip_x = cx + r_mid * tip_rad.cos();
+            let tip_y = cy + r_mid * tip_rad.sin();
+            let back_x = tip_rad.sin();
+            let back_y = -tip_rad.cos();
+            let barb = s * 0.25;
+            for delta in [-38.0_f64, 38.0_f64] {
+                let (sd, cd) = delta.to_radians().sin_cos();
+                let bx = back_x * cd - back_y * sd;
+                let by = back_x * sd + back_y * cd;
+                renderer.line_aa(
+                    tip_x,
+                    tip_y,
+                    tip_x + bx * barb,
+                    tip_y + by * barb,
+                    2.6,
+                    color,
+                );
+            }
         }
         UiIcon::Power => {
-            renderer.ring(center_x, center_y + 2, size / 2 - 2, 4, 82.0, color);
-            renderer.rect(center_x - 2, y, 4, (size / 2 + 2) as u32, color);
-            renderer.rounded_rect(center_x - 4, y - 1, 8, 8, 4, RED);
-            renderer.rect(center_x - 2, y, 4, (size / 2) as u32, color);
+            let r = s * 0.42;
+            renderer.ring_arc(cx, cy + 1.0, r, 3.0, -52.0, 284.0, color);
+            renderer.line_aa(cx, y as f64 + 2.5, cx, cy - 0.5, 3.0, color);
         }
     }
 }
 
 fn draw_page_dots(renderer: &Renderer, page: Page) {
+    renderer.rounded_rect_bordered(136, 928, 104, 24, 12, 0x000E141E, LINE);
+    let mut x = 152;
     for index in 0..4 {
         let active = index == page.index();
-        let width = if active { 30 } else { 12 };
-        let x = 146 + index as i32 * 18;
-        renderer.rounded_rect(x, 934, width, 12, 6, if active { CYAN } else { LINE });
+        let width = if active { 24 } else { 8 };
+        renderer.rounded_rect(x, 936, width, 8, 4, if active { CYAN } else { 0x00475569 });
+        x += width as i32 + 8;
     }
 }
 
 fn draw_overlay(renderer: &Renderer, overlay: Overlay) {
-    renderer.set_origin_x(0);
-    renderer.blend_rect(0, 0, renderer.width(), renderer.height(), 0x00000000, 204);
-    renderer.rounded_rect(20, 348, 336, 266, 20, RED);
-    renderer.rounded_rect(22, 350, 332, 262, 18, CARD);
-    let (line1, line2) = match overlay {
-        Overlay::Confirm(PowerAction::Reboot) => ("确定重启 NAS?", "服务将暂时中断。"),
-        Overlay::Confirm(PowerAction::Shutdown) => ("确定关闭 NAS?", "需手动开机恢复。"),
-        Overlay::Executing(PowerAction::Reboot) => ("重启中...", ""),
-        Overlay::Executing(PowerAction::Shutdown) => ("关机中...", ""),
+    let action = match overlay {
+        Overlay::Confirm(action) | Overlay::Executing(action) => action,
         Overlay::None => return,
     };
-    renderer.text_center(188, 386, line1, 6, TEXT);
-    renderer.text_center(188, 435, line2, 6, TEXT);
+    let (card_border, accent_pill, btn_bg, btn_border) = match action {
+        PowerAction::Reboot => (0x005C3B1E, 0x00A86220, REBOOT_BG, REBOOT_BORDER),
+        PowerAction::Shutdown => (0x005C282C, 0x0094363A, SHUTDOWN_BG, SHUTDOWN_BORDER),
+    };
+    renderer.set_origin_x(0);
+    renderer.blend_rect(0, 0, renderer.width(), renderer.height(), 0x00000000, 204);
+    renderer.rounded_rect_bordered(20, 348, 336, 266, 20, CARD, card_border);
+    renderer.rounded_rect(164, 360, 48, 4, 2, accent_pill);
+    match overlay {
+        Overlay::Confirm(PowerAction::Reboot) => {
+            renderer.text_center_bold_in_rect(188, 380, 42, "确定重启 NAS?", 6, TEXT);
+            renderer.text_center_in_rect(188, 432, 36, "服务将暂时中断。", 4, TEXT_MUTED);
+        }
+        Overlay::Confirm(PowerAction::Shutdown) => {
+            renderer.text_center_bold_in_rect(188, 380, 42, "确定关闭 NAS?", 6, TEXT);
+            renderer.text_center_in_rect(188, 432, 36, "需手动开机恢复。", 4, TEXT_MUTED);
+        }
+        Overlay::Executing(PowerAction::Reboot) => {
+            renderer.text_center_bold_in_rect(188, 348, 266, "重启中...", 6, TEXT);
+        }
+        Overlay::Executing(PowerAction::Shutdown) => {
+            renderer.text_center_bold_in_rect(188, 348, 266, "关机中...", 6, TEXT);
+        }
+        Overlay::None => return,
+    }
     if matches!(overlay, Overlay::Confirm(_)) {
-        renderer.rounded_rect(46, MODAL_BUTTON_Y, 136, 84, 16, CARD_ALT);
+        renderer.rounded_rect_bordered(46, MODAL_BUTTON_Y, 136, 84, 16, CARD_ALT, 0x00334155);
         renderer.text_center_bold_in_rect(114, MODAL_BUTTON_Y, 84, "取消", 6, TEXT);
-        renderer.rounded_rect(195, MODAL_BUTTON_Y, 135, 84, 16, RED);
-        renderer.text_center_bold_in_rect(262, MODAL_BUTTON_Y, 84, "确认", 6, TEXT);
+        renderer.rounded_rect_bordered(195, MODAL_BUTTON_Y, 135, 84, 16, btn_bg, btn_border);
+        renderer.text_center_bold_in_rect(262, MODAL_BUTTON_Y, 84, "确认", 6, 0x00FFFFFF);
     }
 }
 
 fn card(renderer: &Renderer, x: i32, y: i32, width: u32, height: u32, border: u32) {
-    renderer.rounded_rect(x, y, width, height, 16, border);
-    renderer.rounded_rect(x + 1, y + 1, width - 2, height - 2, 15, CARD);
+    renderer.rounded_rect_bordered(x, y, width, height, 16, CARD, border);
 }
 
-fn badge(renderer: &Renderer, x: i32, y: i32, text: &str, background: u32, foreground: u32) -> i32 {
+fn badge(
+    renderer: &Renderer,
+    x: i32,
+    y: i32,
+    text: &str,
+    background: u32,
+    border: u32,
+    foreground: u32,
+) -> i32 {
     let width = renderer.text_width(text, 1) as i32 + 20;
-    renderer.rounded_rect(x, y, width as u32, 30, 8, background);
+    renderer.rounded_rect_bordered(x, y, width as u32, 30, 8, background, border);
     renderer.text_center_bold_in_rect(x + width / 2, y, 30, text, 1, foreground);
     width + 5
 }
 
 fn status_tag(renderer: &Renderer, y: i32, text: &str, active: bool) {
-    let width = renderer.text_width(text, 3) as i32 + 28;
+    let text_w = renderer.text_width(text, 3) as i32;
+    let width = text_w + 38;
     let x = 346 - width;
-    renderer.rounded_rect(
-        x,
-        y,
-        width as u32,
-        38,
-        12,
-        if active { 0x0014331C } else { 0x003A1717 },
-    );
-    renderer.text_center_bold_in_rect(
-        x + width / 2,
-        y,
-        38,
-        text,
-        3,
-        if active { GREEN } else { RED },
-    );
+    let (bg, border, fg) = if active {
+        (0x00122B1B, 0x00235933, GREEN)
+    } else {
+        (0x002F1416, 0x005E262A, RED)
+    };
+    renderer.rounded_rect_bordered(x, y, width as u32, 38, 12, bg, border);
+    renderer.circle_aa(x as f64 + 14.5, y as f64 + 19.0, 3.2, fg);
+    renderer.text_center_bold_in_rect(x + 26 + text_w / 2, y, 38, text, 3, fg);
 }
 
 fn storage_height(data: &SystemData) -> i32 {
@@ -1048,11 +1239,11 @@ fn split_speed(value: f64) -> (String, String) {
 
 fn bar_color(percent: f64) -> u32 {
     if percent >= 90.0 {
-        RED
+        0x00A62C2B
     } else if percent >= 75.0 {
-        ORANGE
+        0x009E5B13
     } else {
-        YELLOW
+        0x001E5694
     }
 }
 
@@ -1138,5 +1329,193 @@ mod tests {
         assert_eq!(split_speed(850.0), ("850".into(), "B/s".into()));
         assert_eq!(split_speed(12_500.0), ("13".into(), "KB/s".into()));
         assert_eq!(split_speed(2_500_000.0), ("2.5".into(), "MB/s".into()));
+    }
+
+    #[test]
+    fn renders_all_pages_and_overlays_cleanly() {
+        use super::{draw, draw_dynamic, draw_swipe};
+        use crate::metrics::{
+            CpuData, DiskHealth, DiskMount, DockerContainer, MemoryData, NetworkIface,
+            ServiceStatus, UptimeData, VirtualMachine,
+        };
+        use crate::render::Renderer;
+
+        let mut fb = vec![0u8; 376 * 960 * 4];
+        let renderer = Renderer::new(fb.as_mut_ptr(), 376, 960, 376 * 4);
+        let data = SystemData {
+            cpu: CpuData {
+                percent: 27.0,
+                freq_mhz: Some(2400.0),
+                temperature_c: Some(52.0),
+            },
+            memory: MemoryData {
+                total_gb: 16.0,
+                used_gb: 8.6,
+                percent: 53.8,
+            },
+            disks: vec![
+                DiskHealth {
+                    name: "mmcblk0".into(),
+                    size: "233G".into(),
+                    model: "Y0S256".into(),
+                    health: Some("PASSED".into()),
+                    temperature: None,
+                    power_on_hours: None,
+                    percent_used: None,
+                    life_range: Some((10, 20)),
+                    reallocated_sectors: None,
+                    disk_type: "emmc".into(),
+                    role: "system".into(),
+                    mounts: vec![DiskMount {
+                        mount: "/".into(),
+                        total_gb: 228.3,
+                        used_gb: 23.7,
+                    }],
+                },
+                DiskHealth {
+                    name: "nvme0n1".into(),
+                    size: "1.9T".into(),
+                    model: "ZHITAI TiPlus7100 2TB".into(),
+                    health: Some("WARNING".into()),
+                    temperature: Some(46.0),
+                    power_on_hours: Some(24054.0),
+                    percent_used: Some(1.0),
+                    life_range: None,
+                    reallocated_sectors: None,
+                    disk_type: "nvme".into(),
+                    role: "ssd".into(),
+                    mounts: vec![DiskMount {
+                        mount: "/mnt/nvme".into(),
+                        total_gb: 1900.0,
+                        used_gb: 1560.0,
+                    }],
+                },
+                DiskHealth {
+                    name: "sda".into(),
+                    size: "14.6T".into(),
+                    model: "WDC WD160EDGZ".into(),
+                    health: Some("FAILED".into()),
+                    temperature: Some(39.0),
+                    power_on_hours: Some(12800.0),
+                    percent_used: None,
+                    life_range: None,
+                    reallocated_sectors: Some(2),
+                    disk_type: "hdd".into(),
+                    role: "hdd".into(),
+                    mounts: vec![DiskMount {
+                        mount: "/mnt/pool".into(),
+                        total_gb: 14600.0,
+                        used_gb: 13580.0,
+                    }],
+                },
+            ],
+            network: vec![NetworkIface {
+                name: "enp2s0".into(),
+                is_up: true,
+                rx_bytes: 1_000_000,
+                tx_bytes: 500_000,
+                rx_speed: 285_600_000.0,
+                tx_speed: 12_800_000.0,
+                ipv4: vec!["192.168.0.10".into()],
+            }],
+            docker: vec![
+                DockerContainer {
+                    names: "immich-server".into(),
+                    state: "running".into(),
+                },
+                DockerContainer {
+                    names: "qbittorrent".into(),
+                    state: "exited".into(),
+                },
+            ],
+            vms: vec![
+                VirtualMachine {
+                    id: "1".into(),
+                    name: "openwrt-gateway".into(),
+                    state: "running".into(),
+                },
+                VirtualMachine {
+                    id: "-".into(),
+                    name: "win11-ltsc".into(),
+                    state: "shut off".into(),
+                },
+            ],
+            services: vec![
+                ServiceStatus {
+                    name: "docker".into(),
+                    active: true,
+                },
+                ServiceStatus {
+                    name: "smbd".into(),
+                    active: false,
+                },
+            ],
+            uptime: UptimeData {
+                days: 12,
+                hours: 6,
+                minutes: 42,
+            },
+            ..SystemData::default()
+        };
+
+        for page in [Page::Overview, Page::Services, Page::Vms, Page::Power] {
+            draw(&renderer, &data, page, 0, Overlay::None);
+            draw_dynamic(&renderer, &data, page, 24);
+            draw_swipe(&renderer, &data, page, [0, 20, 0, 0], -96);
+        }
+        for overlay in [
+            Overlay::Confirm(PowerAction::Reboot),
+            Overlay::Confirm(PowerAction::Shutdown),
+            Overlay::Executing(PowerAction::Reboot),
+            Overlay::Executing(PowerAction::Shutdown),
+        ] {
+            draw(&renderer, &data, Page::Power, 0, overlay);
+        }
+
+        if let Ok(dir) = std::env::var("R1_PANEL_SAMPLE_OUT") {
+            let dir = std::path::PathBuf::from(dir);
+            draw(&renderer, &data, Page::Overview, 0, Overlay::None);
+            renderer
+                .save_bmp(dir.join("mock-overview-top.bmp"))
+                .unwrap();
+            draw(&renderer, &data, Page::Overview, 234, Overlay::None);
+            renderer
+                .save_bmp(dir.join("mock-overview-disks.bmp"))
+                .unwrap();
+            draw(&renderer, &data, Page::Services, 0, Overlay::None);
+            renderer.save_bmp(dir.join("mock-services.bmp")).unwrap();
+            draw(&renderer, &data, Page::Vms, 0, Overlay::None);
+            renderer.save_bmp(dir.join("mock-vms.bmp")).unwrap();
+            draw(&renderer, &data, Page::Power, 0, Overlay::None);
+            renderer.save_bmp(dir.join("mock-power.bmp")).unwrap();
+            draw(
+                &renderer,
+                &data,
+                Page::Power,
+                0,
+                Overlay::Confirm(PowerAction::Reboot),
+            );
+            renderer
+                .save_bmp(dir.join("mock-modal-reboot.bmp"))
+                .unwrap();
+            draw(
+                &renderer,
+                &data,
+                Page::Power,
+                0,
+                Overlay::Confirm(PowerAction::Shutdown),
+            );
+            renderer
+                .save_bmp(dir.join("mock-modal-shutdown.bmp"))
+                .unwrap();
+            draw(
+                &renderer,
+                &data,
+                Page::Power,
+                0,
+                Overlay::Executing(PowerAction::Reboot),
+            );
+            renderer.save_bmp(dir.join("mock-executing.bmp")).unwrap();
+        }
     }
 }

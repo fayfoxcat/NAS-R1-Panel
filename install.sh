@@ -43,7 +43,7 @@ echo "[3/3] 配置 systemd 服务..."
 cat >"${SERVICE}" <<EOF
 [Unit]
 Description=HS-NAS-R1 native display panel
-After=local-fs.target systemd-udev-settle.service
+After=local-fs.target systemd-udev-settle.service systemd-backlight@backlight:intel_backlight.service
 Wants=systemd-udev-settle.service
 # Never give up restarting: a wedged probe or a failed boot-time modeset must
 # not leave the panel dark until someone notices and logs in.

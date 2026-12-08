@@ -1,9 +1,10 @@
 // DRM/KMS display backend — raw DRM IOCTL approach.
 // Opens the DSI display via DRM, sets up KMS mode with dumb buffers.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::io::{FromRawFd, RawFd};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ const DRM_IOCTL_SET_MASTER: u64 = DRM_IO!(0x1e);
 const DRM_IOCTL_MODE_GETRESOURCES: u64 = DRM_IOWR!(0xa0, drm_mode_card_res);
 const DRM_IOCTL_MODE_GETCONNECTOR: u64 = DRM_IOWR!(0xa7, drm_mode_get_connector);
 const DRM_IOCTL_MODE_GETENCODER: u64 = DRM_IOWR!(0xa6, drm_mode_get_encoder);
+const DRM_IOCTL_MODE_GETPROPERTY: u64 = DRM_IOWR!(0xaa, drm_mode_get_property);
+const DRM_IOCTL_MODE_SETPROPERTY: u64 = DRM_IOWR!(0xab, drm_mode_connector_set_property);
 const DRM_IOCTL_MODE_CREATE_DUMB: u64 = DRM_IOWR!(0xb2, drm_mode_create_dumb);
 const DRM_IOCTL_MODE_MAP_DUMB: u64 = DRM_IOWR!(0xb3, drm_mode_map_dumb);
 const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = DRM_IOWR!(0xb4, drm_mode_destroy_dumb);
@@ -35,9 +38,14 @@ const DRM_IOCTL_MODE_ADDFB: u64 = DRM_IOWR!(0xae, drm_mode_fb_cmd);
 const DRM_IOCTL_MODE_SETCRTC: u64 = DRM_IOWR!(0xa2, drm_mode_crtc);
 const DRM_IOCTL_MODE_PAGE_FLIP: u64 = DRM_IOWR!(0xb0, drm_mode_crtc_page_flip);
 
-// DRM page-flip flags / events
+// DRM page-flip / DPMS constants
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_EVENT_FLIP_COMPLETE: u32 = 0x01;
+const DRM_MODE_DPMS_ON: u64 = 0;
+const DRM_MODE_DPMS_OFF: u64 = 3;
+const BOOT_SETTLE_SECS: f64 = 600.0;
+const FB_BLANK_UNBLANK: &[u8] = b"0";
+const FB_BLANK_POWERDOWN: &[u8] = b"4";
 
 // DRM structs (x86_64 Linux ABI)
 #[repr(C)]
@@ -172,6 +180,26 @@ struct drm_mode_crtc_page_flip {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct drm_mode_get_property {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [i8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct drm_mode_connector_set_property {
+    value: u64,
+    prop_id: u32,
+    connector_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct drm_event {
     type_: u32,
     length: u32,
@@ -203,6 +231,13 @@ pub struct DrmDisplay {
     /// front fb id shared with the refresher thread so periodic SETCRTC
     /// always targets the buffer actually on screen.
     front_fb_shared: Arc<AtomicU32>,
+    /// Shared screen-off state so the link refresher never turns the panel
+    /// back on while idle-blanked.
+    screen_off_shared: Arc<AtomicBool>,
+    screen_off: bool,
+    pipe_disabled: bool,
+    dpms_prop_id: Option<u32>,
+    backlight: Option<Backlight>,
     /// pointer to the back (off-screen) buffer the renderer draws into.
     back_ptr: *mut u8,
     fb_size: usize,
@@ -252,6 +287,11 @@ impl DrmDisplay {
         let crtc_id = unsafe { find_crtc_for_conn(raw_fd, conn_id, &crtcs)? };
         log::info!("CRTC: {}", crtc_id);
 
+        let dpms_prop_id = unsafe { find_dpms_prop(raw_fd, conn_id) };
+        log::info!("DPMS property: {:?}", dpms_prop_id);
+
+        let backlight = Backlight::open();
+
         // Create two dumb buffers (front/back) for tear-free page flips.
         let (h0, stride, size) = unsafe { create_dumb(raw_fd, w, h)? };
         let (h1, _, _) = unsafe { create_dumb(raw_fd, w, h)? };
@@ -270,8 +310,17 @@ impl DrmDisplay {
             off0
         );
 
-        // Set CRTC to the front buffer.
+        // Ensure DPMS and CRTC are active on startup (recovers cleanly if a
+        // previous instance exited while the screen was blanked).
+        if let Some(prop_id) = dpms_prop_id {
+            if let Err(error) = unsafe { set_dpms(raw_fd, conn_id, prop_id, DRM_MODE_DPMS_ON) } {
+                log::warn!("Initial DPMS ON failed: {}", error);
+            }
+        }
         unsafe { set_crtc(raw_fd, crtc_id, conn_id, fb0, &mode)? };
+        if let Some(ref bl) = backlight {
+            bl.restore();
+        }
         log::info!("CRTC set");
 
         Ok(DrmDisplay {
@@ -282,6 +331,11 @@ impl DrmDisplay {
             front_fb: fb0,
             back_fb: fb1,
             front_fb_shared: Arc::new(AtomicU32::new(fb0)),
+            screen_off_shared: Arc::new(AtomicBool::new(false)),
+            screen_off: false,
+            pipe_disabled: false,
+            dpms_prop_id,
+            backlight,
             back_ptr: map1 as *mut u8,
             fb_size: size as usize,
             connector_name: conn_name,
@@ -313,11 +367,132 @@ impl DrmDisplay {
         &self.connector_name
     }
 
+    pub fn is_screen_off(&self) -> bool {
+        self.screen_off
+    }
+
+    /// Blank the panel and power down the display pipe (DPMS Off + CRTC
+    /// disable once past the boot-settle window).
+    pub fn sleep(&mut self) {
+        if self.screen_off {
+            return;
+        }
+        // Let any in-flight page flip settle before tearing down the CRTC.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while self.flip_pending && std::time::Instant::now() < deadline {
+            self.poll_flip_events();
+            if self.flip_pending {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        self.flip_pending = false;
+
+        let bl_powered_off = self.backlight.as_ref().is_some_and(|bl| bl.power_off());
+        unsafe {
+            ptr::write_bytes(self._map_ptrs.0 as *mut u8, 0, self.fb_size);
+            ptr::write_bytes(self._map_ptrs.1 as *mut u8, 0, self.fb_size);
+        }
+
+        self.screen_off = true;
+        self.screen_off_shared.store(true, Ordering::SeqCst);
+
+        // Respect the i915 DSI boot-settle guard: avoid cycling the pipe off
+        // during the first 10 minutes after boot; black frame + bl_power
+        // already keeps the panel dark until settled.
+        if system_uptime_secs() >= BOOT_SETTLE_SECS {
+            let raw_fd = self.fd.as_raw_fd();
+            if let Some(prop_id) = self.dpms_prop_id {
+                if let Err(error) =
+                    unsafe { set_dpms(raw_fd, self.connector_id, prop_id, DRM_MODE_DPMS_OFF) }
+                {
+                    log::warn!("DPMS OFF failed: {}", error);
+                }
+            }
+            if let Err(error) = unsafe { set_crtc_disabled(raw_fd, self.crtc_id) } {
+                log::warn!("CRTC disable on sleep failed: {}", error);
+            } else {
+                self.pipe_disabled = true;
+            }
+        }
+        // Only fall back to writing brightness=0 when neither bl_power nor CRTC
+        // power-down turned the backlight off, so systemd-backlight never saves
+        // 0 across reboots (which causes it to clamp brightness to 5% on boot).
+        if !self.pipe_disabled && !bl_powered_off {
+            if let Some(ref bl) = self.backlight {
+                if !bl.is_off() {
+                    bl.zero_brightness();
+                }
+            }
+        }
+        log::info!(
+            "Display asleep (pipe_disabled={}, dpms={}, bl_actual={:?})",
+            self.pipe_disabled,
+            self.dpms_prop_id.is_some(),
+            self.backlight
+                .as_ref()
+                .and_then(|bl| bl.actual_brightness())
+        );
+    }
+
+    /// Promote the freshly rendered back buffer to front, bring DPMS/CRTC back
+    /// online, and restore the backlight without flashing a stale frame.
+    pub fn wake(&mut self) {
+        if !self.screen_off {
+            return;
+        }
+        self.poll_flip_events();
+        self.flip_pending = false;
+        std::mem::swap(&mut self.front_fb, &mut self.back_fb);
+        std::mem::swap(&mut self._map_ptrs.0, &mut self._map_ptrs.1);
+        self.back_ptr = self._map_ptrs.1 as *mut u8;
+        self.front_fb_shared.store(self.front_fb, Ordering::SeqCst);
+
+        let raw_fd = self.fd.as_raw_fd();
+        if self.pipe_disabled {
+            if let Some(prop_id) = self.dpms_prop_id {
+                if let Err(error) =
+                    unsafe { set_dpms(raw_fd, self.connector_id, prop_id, DRM_MODE_DPMS_ON) }
+                {
+                    log::warn!("DPMS ON failed: {}", error);
+                }
+            }
+            if let Err(error) = unsafe {
+                set_crtc(
+                    raw_fd,
+                    self.crtc_id,
+                    self.connector_id,
+                    self.front_fb,
+                    &self.mode,
+                )
+            } {
+                log::warn!("CRTC restore on wake failed: {}", error);
+            }
+            self.pipe_disabled = false;
+        } else if let Err(error) = unsafe {
+            set_crtc(
+                raw_fd,
+                self.crtc_id,
+                self.connector_id,
+                self.front_fb,
+                &self.mode,
+            )
+        } {
+            log::warn!("CRTC sync on wake failed: {}", error);
+        }
+
+        self.screen_off = false;
+        self.screen_off_shared.store(false, Ordering::SeqCst);
+        if let Some(ref bl) = self.backlight {
+            bl.restore();
+        }
+        log::info!("Display awake (fb={})", self.front_fb);
+    }
+
     /// Present the back buffer with a page flip. Returns true when a flip was
     /// actually queued. If a previous flip is still pending the call is
     /// skipped (the frame will be presented on the next attempt).
     pub fn present(&mut self) -> bool {
-        if self.flip_pending {
+        if self.screen_off || self.flip_pending {
             return false;
         }
         let mut flip: drm_mode_crtc_page_flip = unsafe { std::mem::zeroed() };
@@ -395,11 +570,13 @@ impl DrmDisplay {
         let crtc_id = self.crtc_id;
         let connector_id = self.connector_id;
         let front_fb = self.front_fb_shared.clone();
+        let screen_off = self.screen_off_shared.clone();
         let mode = self.mode;
         let light_interval = std::time::Duration::from_secs(30);
         let deep_interval = std::time::Duration::from_secs(300);
         std::thread::spawn(move || {
             let mut last_refresh = std::time::Instant::now();
+            let mut was_screen_off = false;
             // The first full pipe cycle must wait until the system has fully
             // settled after boot. A pipe off/on cycle in the first minutes
             // after boot hits the i915 "Missing case (video_mode == 3)" DSI
@@ -413,6 +590,20 @@ impl DrmDisplay {
                     break;
                 }
                 let now = std::time::Instant::now();
+                if screen_off.load(Ordering::SeqCst) {
+                    touch_kick.store(false, Ordering::SeqCst);
+                    was_screen_off = true;
+                    continue;
+                }
+                if was_screen_off {
+                    was_screen_off = false;
+                    // `wake()` just ran a full SETCRTC; avoid an immediate
+                    // follow-up light or deep refresh right in front of the user.
+                    last_refresh = now;
+                    if now.duration_since(last_deep) >= deep_interval {
+                        last_deep = now - deep_interval + std::time::Duration::from_secs(60);
+                    }
+                }
                 let kick = touch_kick.swap(false, Ordering::SeqCst);
                 let kick_due =
                     kick && now.duration_since(last_refresh) >= std::time::Duration::from_secs(10);
@@ -462,6 +653,9 @@ impl DrmDisplay {
 
 impl Drop for DrmDisplay {
     fn drop(&mut self) {
+        if let Some(ref bl) = self.backlight {
+            bl.restore();
+        }
         let raw_fd = self.fd.as_raw_fd();
         unsafe {
             // Disable CRTC
@@ -690,4 +884,236 @@ unsafe fn set_crtc(
     sc.mode = *mode;
     drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &mut sc).map_err(|e| format!("set_crtc: {:?}", e))?;
     Ok(())
+}
+
+unsafe fn find_dpms_prop(fd: RawFd, conn_id: u32) -> Option<u32> {
+    let mut gc: drm_mode_get_connector = std::mem::zeroed();
+    gc.connector_id = conn_id;
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut gc).ok()?;
+    let n = gc.count_props as usize;
+    if n == 0 {
+        return None;
+    }
+
+    let mut prop_ids = vec![0u32; n];
+    let mut prop_vals = vec![0u64; n];
+    let mut gc2: drm_mode_get_connector = std::mem::zeroed();
+    gc2.connector_id = conn_id;
+    gc2.props_ptr = prop_ids.as_mut_ptr() as u64;
+    gc2.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+    gc2.count_props = n as u32;
+    drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut gc2).ok()?;
+
+    let actual = (gc2.count_props as usize).min(n);
+    for &prop_id in &prop_ids[..actual] {
+        let mut gp: drm_mode_get_property = std::mem::zeroed();
+        gp.prop_id = prop_id;
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut gp).is_ok() {
+            let len = gp
+                .name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(gp.name.len());
+            let name: Vec<u8> = gp.name[..len].iter().map(|&c| c as u8).collect();
+            if name == b"DPMS" {
+                return Some(prop_id);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn set_dpms(fd: RawFd, conn_id: u32, prop_id: u32, mode: u64) -> Result<(), String> {
+    let mut sp = drm_mode_connector_set_property {
+        value: mode,
+        prop_id,
+        connector_id: conn_id,
+    };
+    drm_ioctl(fd, DRM_IOCTL_MODE_SETPROPERTY, &mut sp).map_err(|e| format!("set_dpms: {:?}", e))
+}
+
+fn system_uptime_secs() -> f64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+struct Backlight {
+    brightness_path: PathBuf,
+    actual_brightness_path: PathBuf,
+    bl_power_path: PathBuf,
+    saved_brightness: u32,
+}
+
+impl Backlight {
+    fn open() -> Option<Self> {
+        let mut candidates: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        candidates.sort_by_key(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "intel_backlight" {
+                0
+            } else {
+                1
+            }
+        });
+
+        let env_override = std::env::var("R1_PANEL_BRIGHTNESS").ok();
+        for dir in candidates {
+            let brightness_path = dir.join("brightness");
+            let max_path = dir.join("max_brightness");
+            if !brightness_path.exists() {
+                continue;
+            }
+            let max_brightness = read_u32(&max_path).filter(|&v| v > 0).unwrap_or(100);
+            let current = read_u32(&brightness_path).unwrap_or(max_brightness);
+            let (saved_brightness, recovered) =
+                resolve_target_brightness(current, max_brightness, env_override.as_deref());
+            if recovered {
+                log::warn!(
+                    "Backlight {} was {} / {} (<=10%, likely clamped by systemd-backlight after sleep); restoring to {}",
+                    dir.display(),
+                    current,
+                    max_brightness,
+                    saved_brightness
+                );
+            }
+            log::info!(
+                "Backlight: {} (current={}, max={}, saved={})",
+                dir.display(),
+                current,
+                max_brightness,
+                saved_brightness
+            );
+            return Some(Self {
+                brightness_path,
+                actual_brightness_path: dir.join("actual_brightness"),
+                bl_power_path: dir.join("bl_power"),
+                saved_brightness,
+            });
+        }
+        log::info!("No sysfs backlight device found");
+        None
+    }
+
+    /// Power down the backlight via `bl_power` without mutating `brightness`.
+    /// Returns true when hardware `actual_brightness` reports 0.
+    fn power_off(&self) -> bool {
+        if !self.bl_power_path.exists() {
+            return false;
+        }
+        if let Err(error) = fs::write(&self.bl_power_path, FB_BLANK_POWERDOWN) {
+            log::warn!("Failed to power off bl_power: {}", error);
+            return false;
+        }
+        self.is_off()
+    }
+
+    fn is_off(&self) -> bool {
+        self.actual_brightness() == Some(0)
+    }
+
+    fn actual_brightness(&self) -> Option<u32> {
+        read_u32(&self.actual_brightness_path)
+    }
+
+    fn zero_brightness(&self) {
+        if let Err(error) = fs::write(&self.brightness_path, b"0") {
+            log::warn!("Failed to write backlight 0: {}", error);
+        }
+    }
+
+    fn restore(&self) {
+        if self.bl_power_path.exists() {
+            let _ = fs::write(&self.bl_power_path, FB_BLANK_UNBLANK);
+        }
+        if let Err(error) = fs::write(
+            &self.brightness_path,
+            self.saved_brightness.to_string().as_bytes(),
+        ) {
+            log::warn!(
+                "Failed to restore backlight {}: {}",
+                self.saved_brightness,
+                error
+            );
+        }
+    }
+}
+
+/// Resolve the active brightness and whether a recovery from 0 / systemd-backlight's
+/// 5% minimum clamp occurred.
+fn resolve_target_brightness(
+    current: u32,
+    max_brightness: u32,
+    env_override: Option<&str>,
+) -> (u32, bool) {
+    let max_brightness = max_brightness.max(1);
+    if let Some(raw) = env_override {
+        match raw.trim().parse::<u32>() {
+            Ok(pct) if (1..=100).contains(&pct) => {
+                let value = (((max_brightness as u64 * pct as u64) + 50) / 100)
+                    .clamp(1, max_brightness as u64);
+                return (value as u32, false);
+            }
+            _ => {
+                log::warn!(
+                    "Invalid R1_PANEL_BRIGHTNESS={:?} (expected 1..=100); ignoring",
+                    raw
+                );
+            }
+        }
+    }
+
+    let min_sane = (max_brightness / 10).max(1);
+    if current > min_sane {
+        (current.min(max_brightness), false)
+    } else {
+        (max_brightness, true)
+    }
+}
+
+fn read_u32(path: &PathBuf) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_target_brightness;
+
+    #[test]
+    fn target_brightness_recovers_zero_and_systemd_five_percent_clamp() {
+        assert_eq!(
+            resolve_target_brightness(96_000, 96_000, None),
+            (96_000, false)
+        );
+        assert_eq!(
+            resolve_target_brightness(48_000, 96_000, None),
+            (48_000, false)
+        );
+        assert_eq!(
+            resolve_target_brightness(4_800, 96_000, None),
+            (96_000, true)
+        );
+        assert_eq!(resolve_target_brightness(0, 96_000, None), (96_000, true));
+        assert_eq!(
+            resolve_target_brightness(4_800, 96_000, Some("5")),
+            (4_800, false)
+        );
+        assert_eq!(
+            resolve_target_brightness(96_000, 96_000, Some("80")),
+            (76_800, false)
+        );
+        assert_eq!(
+            resolve_target_brightness(4_800, 96_000, Some("0")),
+            (96_000, true)
+        );
+        assert_eq!(
+            resolve_target_brightness(4_800, 96_000, Some("abc")),
+            (96_000, true)
+        );
+    }
 }

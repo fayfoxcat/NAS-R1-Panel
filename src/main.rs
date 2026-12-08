@@ -19,6 +19,7 @@ use std::sync::Arc;
 /// Restart the panel when the collectors have been silent this long. The fast
 /// worker produces a sample every 500 ms, so this only trips when it is wedged.
 const WATCHDOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 
 fn main() {
     env_logger::init();
@@ -93,6 +94,17 @@ fn main() {
     let metric_updates = metrics_worker::spawn(running.clone());
     let mut last_sample = std::time::Instant::now();
     let mut watchdog_fired = false;
+    let idle_timeout = parse_idle_timeout(std::env::var("R1_PANEL_IDLE_TIMEOUT").ok().as_deref());
+    let mut idle = IdleMonitor::new(idle_timeout, touch.is_some(), std::time::Instant::now());
+    if let Some(timeout) = idle_timeout {
+        if touch.is_some() {
+            log::info!("Auto screen-off enabled: {}s", timeout.as_secs());
+        } else {
+            log::warn!("Auto screen-off disabled: no touch device to wake the panel");
+        }
+    } else {
+        log::info!("Auto screen-off disabled via R1_PANEL_IDLE_TIMEOUT=0");
+    }
 
     while running.load(Ordering::SeqCst) {
         let loop_started = std::time::Instant::now();
@@ -103,8 +115,30 @@ fn main() {
             .clamp(0.001, 0.05);
         last_frame = frame_now;
         let mut direct_scroll = false;
-        if let Some(ref mut input) = touch {
+        let touch_update = touch.as_mut().and_then(|input| {
             let update = input.poll(display.width() as i32, display.height() as i32);
+            match idle.on_touch(display.is_screen_off(), &update, frame_now) {
+                TouchWakeAction::WakeAndSwallow => {
+                    touch_active = false;
+                    inertia_active = false;
+                    scroll_velocity = 0.0;
+                    scroll_fraction = 0.0;
+                    last_scroll_event = None;
+                    render.set_framebuffer(display.fb_ptr());
+                    view::draw(&render, &data, page, scroll[page.index()], overlay);
+                    display.wake();
+                    full_redraw_pending = false;
+                    dynamic_redraw_pending = false;
+                    None
+                }
+                TouchWakeAction::Swallow => {
+                    touch_active = false;
+                    None
+                }
+                TouchWakeAction::None | TouchWakeAction::Process => Some(update),
+            }
+        });
+        if let Some(update) = touch_update {
             touch_active = update.touching;
             if update.touch_started {
                 refresh_kick.store(true, Ordering::SeqCst);
@@ -369,7 +403,20 @@ fn main() {
             watchdog_fired = true;
             break;
         }
-        if !touch_active && !inertia_active && swipe_anim.is_none() {
+        let busy = touch_active
+            || inertia_active
+            || swipe_anim.is_some()
+            || matches!(overlay, view::Overlay::Executing(_));
+        if idle.should_sleep(std::time::Instant::now(), display.is_screen_off(), busy) {
+            if matches!(overlay, view::Overlay::Confirm(_)) {
+                overlay = view::Overlay::None;
+            }
+            display.sleep();
+            full_redraw_pending = false;
+            dynamic_redraw_pending = false;
+        }
+
+        if !display.is_screen_off() && !touch_active && !inertia_active && swipe_anim.is_none() {
             render.set_framebuffer(display.fb_ptr());
             if full_redraw_pending {
                 // Full redraws re-paint the overlay, so they keep running while
@@ -392,8 +439,11 @@ fn main() {
 
         // Keep the full active frame (rendering included) close to the panel's
         // 56 Hz refresh period. A shorter idle cadence reduces touch-down
-        // latency without continually redrawing the screen.
-        let target_loop = if touch_active || inertia_active || swipe_anim.is_some() {
+        // latency without continually redrawing the screen, while screen-off
+        // can poll more gently.
+        let target_loop = if display.is_screen_off() {
+            std::time::Duration::from_millis(35)
+        } else if touch_active || inertia_active || swipe_anim.is_some() {
             std::time::Duration::from_millis(18)
         } else {
             std::time::Duration::from_millis(8)
@@ -485,5 +535,164 @@ fn capture_frame(renderer: &render::Renderer) {
     match renderer.save_bmp(&path) {
         Ok(()) => log::info!("Captured first frame to {}", path.display()),
         Err(error) => log::error!("Failed to capture {}: {}", path.display(), error),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TouchWakeAction {
+    None,
+    Process,
+    WakeAndSwallow,
+    Swallow,
+}
+
+struct IdleMonitor {
+    timeout: Option<std::time::Duration>,
+    has_touch: bool,
+    last_activity: std::time::Instant,
+    swallow_gesture: bool,
+}
+
+impl IdleMonitor {
+    fn new(timeout: Option<std::time::Duration>, has_touch: bool, now: std::time::Instant) -> Self {
+        Self {
+            timeout,
+            has_touch,
+            last_activity: now,
+            swallow_gesture: false,
+        }
+    }
+
+    fn should_sleep(&self, now: std::time::Instant, screen_off: bool, busy: bool) -> bool {
+        if screen_off || !self.has_touch || busy {
+            return false;
+        }
+        self.timeout
+            .is_some_and(|timeout| now.duration_since(self.last_activity) >= timeout)
+    }
+
+    fn on_touch(
+        &mut self,
+        screen_off: bool,
+        update: &input::TouchUpdate,
+        now: std::time::Instant,
+    ) -> TouchWakeAction {
+        let has_activity = update.touch_started
+            || update.touching
+            || update.tap.is_some()
+            || update.scroll_y != 0
+            || update.swipe_x.is_some()
+            || update.scroll_finished
+            || update.swipe_finished;
+        if has_activity {
+            self.last_activity = now;
+        }
+
+        if screen_off {
+            if has_activity {
+                self.swallow_gesture = update.touching;
+                TouchWakeAction::WakeAndSwallow
+            } else {
+                TouchWakeAction::None
+            }
+        } else if self.swallow_gesture {
+            if !update.touching {
+                self.swallow_gesture = false;
+            }
+            TouchWakeAction::Swallow
+        } else {
+            TouchWakeAction::Process
+        }
+    }
+}
+
+fn parse_idle_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    let default = Some(std::time::Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS));
+    let Some(raw) = raw else {
+        return default;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(std::time::Duration::from_secs(secs)),
+        Err(_) => {
+            log::warn!("Invalid R1_PANEL_IDLE_TIMEOUT={:?}; using 300s", raw);
+            default
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_idle_timeout, IdleMonitor, TouchWakeAction};
+    use crate::input::TouchUpdate;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_timeout_defaults_to_five_minutes_and_supports_disable() {
+        assert_eq!(parse_idle_timeout(None), Some(Duration::from_secs(300)));
+        assert_eq!(parse_idle_timeout(Some("0")), None);
+        assert_eq!(
+            parse_idle_timeout(Some("120")),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_idle_timeout(Some("abc")),
+            Some(Duration::from_secs(300))
+        );
+    }
+
+    #[test]
+    fn wake_touch_swallows_entire_gesture_until_release() {
+        let t0 = Instant::now();
+        let mut idle = IdleMonitor::new(Some(Duration::from_secs(300)), true, t0);
+        assert!(!idle.should_sleep(t0 + Duration::from_secs(299), false, false));
+        assert!(idle.should_sleep(t0 + Duration::from_secs(300), false, false));
+        assert!(!idle.should_sleep(t0 + Duration::from_secs(300), false, true));
+        assert!(!idle.should_sleep(t0 + Duration::from_secs(300), true, false));
+
+        // Finger presses down while asleep -> wakes screen, swallows touch.
+        let down = TouchUpdate {
+            touch_started: true,
+            touching: true,
+            ..TouchUpdate::default()
+        };
+        assert_eq!(
+            idle.on_touch(true, &down, t0 + Duration::from_secs(301)),
+            TouchWakeAction::WakeAndSwallow
+        );
+
+        // Dragging and releasing that same wake finger must remain swallowed.
+        let move_ev = TouchUpdate {
+            touching: true,
+            scroll_y: 25,
+            ..TouchUpdate::default()
+        };
+        assert_eq!(
+            idle.on_touch(false, &move_ev, t0 + Duration::from_secs(301)),
+            TouchWakeAction::Swallow
+        );
+
+        let release_tap = TouchUpdate {
+            touching: false,
+            tap: Some((260, 540)),
+            ..TouchUpdate::default()
+        };
+        assert_eq!(
+            idle.on_touch(false, &release_tap, t0 + Duration::from_secs(301)),
+            TouchWakeAction::Swallow
+        );
+
+        // Next touch after release processes normally.
+        assert_eq!(
+            idle.on_touch(false, &down, t0 + Duration::from_secs(302)),
+            TouchWakeAction::Process
+        );
+    }
+
+    #[test]
+    fn auto_sleep_stays_disabled_without_touch_device() {
+        let t0 = Instant::now();
+        let idle = IdleMonitor::new(Some(Duration::from_secs(300)), false, t0);
+        assert!(!idle.should_sleep(t0 + Duration::from_secs(600), false, false));
     }
 }
